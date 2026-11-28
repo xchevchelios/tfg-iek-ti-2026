@@ -45,4 +45,5 @@ frontend/.env.*.local
 
 # Credenciales del firmware del gateway (ver firmware/gateway/secretos.example.h)
 firmware/gateway/secretos.h
+firmware/**/secretos.h
 firmware/pruebas/.deps/
