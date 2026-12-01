@@ -1,6 +1,6 @@
 /*
  * =====================================================================
- * NODO DE MEDICION v3.0 — protocolo LoRa v3 (ACK de MEDIR)
+ * NODO DE MEDICION v3.2 — protocolo LoRa v3 (ACK de MEDIR)
  * =====================================================================
  * Igual que el nodo v2 en lo que mide y como mide (ventana de medicion,
  * SDS011 dormido hasta la orden, promedio del tramo final), mas:
@@ -11,6 +11,8 @@
  *       http://192.168.4.1/log        monitor serie
  *       http://192.168.4.1/actualizar subir un firmware nuevo (.bin)
  *       http://192.168.4.1/prueba     prueba de carga (para el multimetro)
+ *       http://192.168.4.1/sensores   prueba de sensores: PM2.5, PM10, T y HR
+ *                                     en vivo (desde la 3.0.3)
  *     Tambien acepta OTA desde el IDE de Arduino (ArduinoOTA, clave OTA_CLAVE).
  *
  *  2. Auto-recuperacion:
@@ -39,11 +41,16 @@
  * Pines: E220 (RX 16, TX 17, M0 19, M1 18) | SDS011 (TX->33, RX->32)
  *        DHT21 (4) | LED (2)
  * Librerias: "DHT sensor library" (Adafruit) y su dependencia "Adafruit
- *            Unified Sensor". El SDS011 ya no usa libreria (sds011.h).
+ *            Unified Sensor".
+ * SDS011:    desde la 3.2.0 en MODO CONSULTA (sensor_pm.h, sin libreria):
+ *            no manda datos solo, el nodo le pide una medicion por segundo
+ *            mientras mide. Dormir y despertar se confirman con la respuesta
+ *            del sensor; el estado se ve en la pagina y en /log.
  * Esquema de particiones: el de fabrica ("Default 4MB with spiffs") ya
  * tiene lugar para OTA.
  *
- * LED:  fijo           -> midiendo (SDS011 despierto) o prueba de carga
+ * LED:  fijo           -> midiendo (SDS011 despierto), prueba de carga o
+ *                         prueba de sensores
  *       parpadeo       -> no llegan ordenes del gateway
  *       2 parpadeos    -> el DHT21 no respondio en la ultima medicion
  *       3 parpadeos    -> el SDS011 no respondio en la ultima medicion
@@ -58,7 +65,7 @@
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 #include "DHT.h"
-#include "sds011.h"   // SDS011 sin libreria externa
+#include "sensor_pm.h"   // SDS011 en modo consulta
 
 #if __has_include("secretos.h")
 #include "secretos.h"
@@ -78,15 +85,15 @@
 const uint8_t ID_NODO = 2;
 // ======================================================================
 
-#define FIRMWARE_VERSION "3.0.1"
+#define FIRMWARE_VERSION "3.2.0"
 const uint8_t FIRMWARE_CODIGO = 30;   // el que viaja por LoRa: 30 = 3.0
 
 #define RXD2    16
 #define TXD2    17
 #define PIN_M0  19
 #define PIN_M1  18
-#define RX_SDS  33   // TX del SDS011
-#define TX_SDS  32   // RX del SDS011
+#define RX_SDS  13   // TX del SDS011
+#define TX_SDS  14   // RX del SDS011
 #define DHTPIN  4
 #define DHTTYPE DHT21
 #define LED_PIN 2
@@ -95,6 +102,7 @@ const uint8_t FIRMWARE_CODIGO = 30;   // el que viaja por LoRa: 30 = 3.0
 // reenvia la orden una vez: a veces la primera se pierde.
 const uint32_t REINTENTO_DESPERTAR_MS = 5000;
 const uint32_t INTERVALO_DHT_MS = 2500;      // el DHT21 pide 2 s entre lecturas
+const uint32_t INTERVALO_CONSULTA_PM_MS = 1000;  // una medicion del SDS011 por segundo
 const uint32_t PERIODO_INICIAL_S = 300;      // hasta escuchar la primera orden
 
 // Auto-recuperacion
@@ -112,8 +120,12 @@ const uint8_t WIFI_CANAL = 6;
 // Prueba de carga: SDS011 encendido + una transmision LoRa por segundo.
 const uint16_t PRUEBA_MAX_S = 120;
 
+// Prueba de sensores: SDS011 despierto y DHT21 leido cada 2,5 s, con los
+// valores en vivo en /sensores. No transmite nada por LoRa.
+const uint16_t SENSORES_MAX_S = 300;
+
 DHT dht(DHTPIN, DHTTYPE);
-Sds011 sds;
+SensorPM pm;
 WebServer web(80);
 Preferences nvs;
 Registro Log;
@@ -135,6 +147,22 @@ volatile uint32_t ultimaOrden = 0;     // ultimo MEDIR escuchado
 volatile uint32_t periodoMs   = PERIODO_INICIAL_S * 1000UL;
 volatile uint32_t pruebaHastaMs = 0;   // 0 = sin prueba de carga
 volatile bool     pruebaActiva = false;
+
+// Estado del SDS011 segun su ultima confirmacion (lo escribe core 0)
+enum EstadoSDS : uint8_t { SDS_SIN_DATO, SDS_DURMIENDO, SDS_TRABAJANDO, SDS_NO_CONFIRMA };
+volatile uint8_t estadoSDS = SDS_SIN_DATO;
+volatile bool    sdsEnConsulta = false;
+
+// Prueba de sensores (la arranca la pagina web, la termina TareaSensores)
+struct LecturaEnVivo {
+  float    pm25, pm10, temperatura, humedad;   // ultima lectura (NAN = sin dato)
+  uint32_t msPM, msTH;                         // millis() de cada lectura
+  uint16_t lecturasPM, lecturasTH, fallasTH;
+};
+LecturaEnVivo enVivo = {NAN, NAN, NAN, NAN, 0, 0, 0, 0, 0};
+portMUX_TYPE  muxEnVivo = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t sensoresHastaMs = 0;
+volatile bool     pruebaSensores = false;
 
 // ---- Radio (core 1) ----
 Receptor receptor;
@@ -165,6 +193,23 @@ uint16_t arranques = 0;
 char     nombreRed[16];
 
 // ========================= SENSORES (core 0) ==========================
+void despertarSDS() {
+  if (pm.despertar()) estadoSDS = SDS_TRABAJANDO;
+  else {
+    estadoSDS = SDS_NO_CONFIRMA;
+    Log.println("[SDS011] No confirmó la orden de despertar");
+  }
+  pm.vaciar();
+}
+
+void dormirSDS() {
+  if (pm.dormir()) estadoSDS = SDS_DURMIENDO;
+  else {
+    estadoSDS = SDS_NO_CONFIRMA;
+    Log.println("[SDS011] No confirmó la orden de dormir: puede seguir encendido");
+  }
+}
+
 void TareaSensores(void*) {
   esp_task_wdt_add(NULL);
   VentanaMedicion ventana;
@@ -172,6 +217,10 @@ void TareaSensores(void*) {
   bool hubLecturaSDS = false;
   bool reintentado = false;
   bool sdsPorPrueba = false;
+  bool sdsPorSensores = false;
+  bool reintentoSensores = false;
+  uint32_t inicioSensores = 0;
+  uint32_t ultimaConsultaPM = 0;
 
   for (;;) {
     esp_task_wdt_reset();
@@ -180,8 +229,7 @@ void TareaSensores(void*) {
     OrdenMedir orden;
     if (xQueueReceive(buzonOrden, &orden, 0) == pdPASS &&
         ventana.iniciar(orden.ronda, orden.estabilizacion_s, ahora)) {
-      while (Serial1.available()) Serial1.read();
-      sds.wakeup();
+      despertarSDS();
       midiendo = true;
       hubLecturaSDS = false;
       reintentado = false;
@@ -191,33 +239,87 @@ void TareaSensores(void*) {
     // Prueba de carga: el SDS011 queda despierto mientras dure.
     if (pruebaActiva && !sdsPorPrueba) {
       sdsPorPrueba = true;
-      if (!ventana.activa()) sds.wakeup();
+      if (!ventana.activa()) despertarSDS();
     } else if (!pruebaActiva && sdsPorPrueba) {
       sdsPorPrueba = false;
-      if (!ventana.activa()) sds.sleep();
+      if (!ventana.activa() && !pruebaSensores) dormirSDS();
+    }
+
+    // Prueba de sensores: vence sola o la corta la pagina (sensoresHastaMs = ahora).
+    if (pruebaSensores && (int32_t)(ahora - sensoresHastaMs) >= 0) {
+      pruebaSensores = false;
+      Log.printf("[SENSORES] Fin de la prueba (%u lecturas PM, %u T/HR, %u fallas DHT21)\n",
+                 enVivo.lecturasPM, enVivo.lecturasTH, enVivo.fallasTH);
+    }
+    if (pruebaSensores && !sdsPorSensores) {
+      sdsPorSensores = true;
+      reintentoSensores = false;
+      inicioSensores = ahora;
+      ultimoDHT = ahora - INTERVALO_DHT_MS;   // primera T/HR enseguida
+      if (!ventana.activa()) {
+        despertarSDS();
+      }
+    } else if (!pruebaSensores && sdsPorSensores) {
+      sdsPorSensores = false;
+      if (!ventana.activa() && !pruebaActiva) dormirSDS();
+    }
+
+    // SDS011 en modo consulta: se le pide una medicion por segundo y la
+    // respuesta (una sola lectura) sirve a la ventana y a la prueba.
+    const bool quierePM = ventana.activa() || pruebaSensores;
+    if (quierePM && ahora - ultimaConsultaPM >= INTERVALO_CONSULTA_PM_MS) {
+      pm.consultar();
+      ultimaConsultaPM = ahora;
+    }
+    float p25, p10;
+    const bool leyoPM = quierePM && pm.leer(&p25, &p10);
+    if (leyoPM && pruebaSensores) {
+      portENTER_CRITICAL(&muxEnVivo);
+      enVivo.pm25 = p25;
+      enVivo.pm10 = p10;
+      enVivo.msPM = ahora;
+      enVivo.lecturasPM++;
+      portEXIT_CRITICAL(&muxEnVivo);
+    } else if (pruebaSensores && !ventana.activa() && enVivo.lecturasPM == 0 &&
+               !reintentoSensores && ahora - inicioSensores > REINTENTO_DESPERTAR_MS) {
+      despertarSDS();
+      reintentoSensores = true;
+      Log.println("[SENSORES] El SDS011 no responde, reintento");
+    }
+
+    // DHT21: lo pide la ventana (en su tramo de promedio) o la prueba.
+    const bool thVentana = ventana.enTramoDePromedio(ahora);
+    if ((thVentana || pruebaSensores) && ahora - ultimoDHT >= INTERVALO_DHT_MS) {
+      // readHumidity reutiliza la lectura que acaba de hacer readTemperature.
+      const float t = dht.readTemperature();
+      const float hr = dht.readHumidity();
+      ultimoDHT = ahora;
+      if (thVentana) ventana.agregarTH(t, hr, ahora);
+      if (pruebaSensores) {
+        portENTER_CRITICAL(&muxEnVivo);
+        enVivo.temperatura = t;
+        enVivo.humedad = hr;
+        enVivo.msTH = ahora;
+        if (isnan(t) || isnan(hr)) enVivo.fallasTH++;
+        else enVivo.lecturasTH++;
+        portEXIT_CRITICAL(&muxEnVivo);
+      }
     }
 
     if (ventana.activa()) {
-      float p25, p10;
-      if (sds.read(&p25, &p10) == 0) {
+      if (leyoPM) {
         hubLecturaSDS = true;
         ventana.agregarPM(p25, p10, ahora);
       } else if (!hubLecturaSDS && !reintentado &&
                  ventana.transcurrido(ahora) > REINTENTO_DESPERTAR_MS) {
-        sds.wakeup();
+        despertarSDS();
         reintentado = true;
         Log.println("[SDS011] No responde, reintento");
       }
 
-      if (ventana.enTramoDePromedio(ahora) && ahora - ultimoDHT >= INTERVALO_DHT_MS) {
-        // readHumidity reutiliza la lectura que acaba de hacer readTemperature.
-        ventana.agregarTH(dht.readTemperature(), dht.readHumidity(), ahora);
-        ultimoDHT = ahora;
-      }
-
       if (ventana.vencida(ahora)) {
         ResultadoMedicion r = ventana.cerrar();
-        if (!pruebaActiva) sds.sleep();
+        if (!pruebaActiva && !pruebaSensores) dormirSDS();
         portENTER_CRITICAL(&muxResultado);
         resultado = r;
         portEXIT_CRITICAL(&muxResultado);
@@ -490,7 +592,7 @@ void TareaLED(void*) {
     bool sin = sinOrdenes();
     if (sin && !avisado) Log.println("[LoRa] Sin órdenes del gateway");
     avisado = sin;
-    if (midiendo || pruebaActiva) {
+    if (midiendo || pruebaActiva || pruebaSensores) {
       digitalWrite(LED_PIN, HIGH);
       vTaskDelay(100 / portTICK_PERIOD_MS);
     } else if (sin) {
@@ -545,6 +647,18 @@ String textoReinicioLargo(uint8_t r) {
   }
 }
 
+String textoEstadoSDS() {
+  String t;
+  switch (estadoSDS) {
+    case SDS_DURMIENDO:   t = "<span class=bien>durmiendo (ventilador apagado)</span>"; break;
+    case SDS_TRABAJANDO:  t = "trabajando"; break;
+    case SDS_NO_CONFIRMA: t = "<span class=mal>no confirma las órdenes</span>"; break;
+    default:              t = "sin dato"; break;
+  }
+  t += sdsEnConsulta ? " · modo consulta" : " · <span class=mal>modo consulta sin confirmar</span>";
+  return t;
+}
+
 void paginaEstado() {
   portENTER_CRITICAL(&muxResultado);
   ResultadoMedicion r = resultado;
@@ -557,7 +671,8 @@ void paginaEstado() {
   h += "<!doctype html><html><head><meta charset=utf-8><meta http-equiv=refresh content=5>";
   h += "<title>"; h += nombreRed; h += "</title>"; h += ESTILO; h += "</head><body>";
   h += "<h1>"; h += nombreRed; h += "</h1>";
-  h += "<a href=/log>Monitor serie</a><a href=/prueba>Prueba de carga</a><a href=/actualizar>Actualizar firmware</a>";
+  h += "<a href=/log>Monitor serie</a><a href=/sensores>Prueba de sensores</a>"
+       "<a href=/prueba>Prueba de carga</a><a href=/actualizar>Actualizar firmware</a>";
 
   h += "<h2>Estación</h2><table>";
   h += fila("Dirección LoRa", String(ID_NODO));
@@ -600,10 +715,13 @@ void paginaEstado() {
   h += fila("Ronda", r.ronda ? String(r.ronda) : String("todavía no midió"));
   h += fila("PM2.5 | PM10 | T | HR", valores);
   h += fila("Lecturas del SDS011 promediadas", String(r.muestras_pm));
+  h += fila("SDS011", textoEstadoSDS());
   h += fila("Midiendo ahora", midiendo ? "sí" : "no");
   h += "</table>";
   if (pruebaActiva)
     h += "<p class=mal>Prueba de carga en curso: " + String((pruebaHastaMs - millis()) / 1000) + " s</p>";
+  if (pruebaSensores)
+    h += "<p class=mal>Prueba de sensores en curso: " + String((sensoresHastaMs - millis()) / 1000) + " s</p>";
   h += "</body></html>";
   web.send(200, "text/html; charset=utf-8", h);
 }
@@ -643,6 +761,98 @@ void paginaPrueba() {
   }
   h += "</body></html>";
   web.send(200, "text/html; charset=utf-8", h);
+}
+
+// ---- Prueba de sensores ----
+// La pagina se carga una vez y pide /sensores.json cada segundo.
+void paginaSensores() {
+  if (web.hasArg("s")) {
+    long s = web.arg("s").toInt();
+    if (s > 0) {
+      if (s > SENSORES_MAX_S) s = SENSORES_MAX_S;
+      portENTER_CRITICAL(&muxEnVivo);
+      enVivo = {NAN, NAN, NAN, NAN, 0, 0, 0, 0, 0};
+      portEXIT_CRITICAL(&muxEnVivo);
+      sensoresHastaMs = millis() + (uint32_t)s * 1000UL;
+      pruebaSensores = true;
+      Log.printf("[SENSORES] Prueba de sensores por %ld s\n", s);
+    } else {
+      sensoresHastaMs = millis();   // la corta TareaSensores
+    }
+    web.sendHeader("Location", "/sensores");
+    web.send(303);
+    return;
+  }
+  String h;
+  h.reserve(2600);
+  h += "<!doctype html><html><head><meta charset=utf-8><title>Prueba de sensores</title>";
+  h += ESTILO;
+  h += "<style>.v{font-size:1.6em;font-weight:bold}small{color:#777}</style>";
+  h += "</head><body><h1>Prueba de sensores</h1><p><a href=/>Volver</a></p>"
+       "<p>Despierta el SDS011 y lee el DHT21 cada 2,5 s. Los valores se actualizan solos. "
+       "El SDS011 tarda unos 30 s en estabilizarse: las primeras lecturas de PM pueden "
+       "variar mucho. No transmite por LoRa; si llega una orden del gateway, la medición "
+       "normal se hace igual.</p>"
+       "<p id=ctl></p>"
+       "<table>"
+       "<tr><td>PM2.5</td><td><span class=v id=pm25>-</span> µg/m³ <small id=apm></small></td></tr>"
+       "<tr><td>PM10</td><td><span class=v id=pm10>-</span> µg/m³</td></tr>"
+       "<tr><td>Temperatura</td><td><span class=v id=t>-</span> °C <small id=ath></small></td></tr>"
+       "<tr><td>Humedad</td><td><span class=v id=hr>-</span> %</td></tr>"
+       "<tr><td>Lecturas SDS011</td><td id=npm>-</td></tr>"
+       "<tr><td>Lecturas DHT21 (ok / fallas)</td><td id=nth>-</td></tr>"
+       "</table>"
+       "<script>"
+       "function $(i){return document.getElementById(i)}"
+       "function f(x,d){return x===null?'<span class=mal>sin dato</span>':x.toFixed(d)}"
+       "function e(ms){return ms===null?'':'(hace '+Math.round(ms/1000)+' s)'}"
+       "function act(){fetch('/sensores.json').then(r=>r.json()).then(d=>{"
+       "$('ctl').innerHTML=d.activa"
+       "?'<span class=mal>En curso: quedan '+d.quedan+' s</span> <a href=\"/sensores?s=0\">Detener</a>'"
+       ":'Iniciar: <a href=\"/sensores?s=60\">60 s</a><a href=\"/sensores?s=120\">120 s</a>"
+       "<a href=\"/sensores?s=300\">5 min</a>';"
+       "$('pm25').innerHTML=f(d.pm25,1);$('pm10').innerHTML=f(d.pm10,1);"
+       "$('t').innerHTML=f(d.t,1);$('hr').innerHTML=f(d.hr,0);"
+       "$('apm').textContent=e(d.edadPM);$('ath').textContent=e(d.edadTH);"
+       "$('npm').textContent=d.nPM;$('nth').textContent=d.nTH+' / '+d.fallasTH;"
+       "}).catch(()=>{$('ctl').innerHTML='<span class=mal>Sin conexión con la estación</span>'})}"
+       "act();setInterval(act,1000);"
+       "</script></body></html>";
+  web.send(200, "text/html; charset=utf-8", h);
+}
+
+// NAN no es JSON valido: va como null.
+static void numeroJson(char* b, size_t n, float x, uint8_t dec) {
+  if (isnan(x)) snprintf(b, n, "null");
+  else snprintf(b, n, "%.*f", dec, x);
+}
+
+void datosSensores() {
+  portENTER_CRITICAL(&muxEnVivo);
+  LecturaEnVivo v = enVivo;
+  portEXIT_CRITICAL(&muxEnVivo);
+  const uint32_t ahora = millis();
+  const bool activa = pruebaSensores;
+  const long quedan = activa ? (long)(sensoresHastaMs - ahora) / 1000 : 0;
+
+  char pm25[12], pm10[12], t[12], hr[12], edadPM[12], edadTH[12];
+  numeroJson(pm25, sizeof(pm25), v.pm25, 1);
+  numeroJson(pm10, sizeof(pm10), v.pm10, 1);
+  numeroJson(t, sizeof(t), v.temperatura, 1);
+  numeroJson(hr, sizeof(hr), v.humedad, 0);
+  if (v.msPM) snprintf(edadPM, sizeof(edadPM), "%lu", (unsigned long)(ahora - v.msPM));
+  else snprintf(edadPM, sizeof(edadPM), "null");
+  if (v.msTH) snprintf(edadTH, sizeof(edadTH), "%lu", (unsigned long)(ahora - v.msTH));
+  else snprintf(edadTH, sizeof(edadTH), "null");
+
+  char j[256];
+  snprintf(j, sizeof(j),
+           "{\"activa\":%s,\"quedan\":%ld,\"pm25\":%s,\"pm10\":%s,\"t\":%s,\"hr\":%s,"
+           "\"edadPM\":%s,\"edadTH\":%s,\"nPM\":%u,\"nTH\":%u,\"fallasTH\":%u}",
+           activa ? "true" : "false", quedan < 0 ? 0 : quedan, pm25, pm10, t, hr,
+           edadPM, edadTH, v.lecturasPM, v.lecturasTH, v.fallasTH);
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(200, "application/json", j);
 }
 
 void paginaActualizar() {
@@ -696,6 +906,8 @@ void iniciarWiFi() {
   web.on("/", paginaEstado);
   web.on("/log", paginaLog);
   web.on("/prueba", paginaPrueba);
+  web.on("/sensores", paginaSensores);
+  web.on("/sensores.json", datosSensores);
   web.on("/actualizar", HTTP_GET, paginaActualizar);
   web.on("/actualizar", HTTP_POST, finActualizar, subiendoActualizacion);
   web.onNotFound([]() { web.send(404, "text/plain", "No existe"); });
@@ -761,9 +973,15 @@ void setup() {
 
   // Con los pines explicitos: la variante de un solo argumento reinicia el
   // puerto sin pines y, segun la version del core, puede ir a los de fabrica.
-  sds.begin(&Serial1, RX_SDS, TX_SDS);
+  pm.begin(&Serial1, RX_SDS, TX_SDS);
   delay(1000);   // el SDS011 recien encendido no atiende comandos de inmediato
-  sds.sleep();   // arranca dormido: solo trabaja cuando el gateway lo pide
+  // Despierto para que acepte el cambio de modo; despues a dormir hasta la orden.
+  despertarSDS();
+  sdsEnConsulta = pm.modoConsulta();
+  Log.println(sdsEnConsulta ? "[SDS011] Modo consulta confirmado"
+                            : "[SDS011] No confirmó el modo consulta: revisar cableado TX/RX");
+  dormirSDS();
+  if (estadoSDS == SDS_DURMIENDO) Log.println("[SDS011] Durmiendo hasta la orden de medir");
   dht.begin();
 
   iniciarWiFi();
