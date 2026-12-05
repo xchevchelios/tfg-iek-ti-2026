@@ -65,7 +65,7 @@
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 #include "DHT.h"
-#include "sensor_pm.h"   // SDS011 en modo consulta
+#include "sensor_pm.h"  // SDS011 en modo consulta
 
 #if __has_include("secretos.h")
 #include "secretos.h"
@@ -86,29 +86,29 @@ const uint8_t ID_NODO = 2;
 // ======================================================================
 
 #define FIRMWARE_VERSION "3.2.0"
-const uint8_t FIRMWARE_CODIGO = 30;   // el que viaja por LoRa: 30 = 3.0
+const uint8_t FIRMWARE_CODIGO = 30;  // el que viaja por LoRa: 30 = 3.0
 
-#define RXD2    16
-#define TXD2    17
-#define PIN_M0  19
-#define PIN_M1  18
-#define RX_SDS  13   // TX del SDS011
-#define TX_SDS  14   // RX del SDS011
-#define DHTPIN  4
+#define RXD2 16
+#define TXD2 17
+#define PIN_M0 19
+#define PIN_M1 18
+#define RX_SDS 13  // TX del SDS011
+#define TX_SDS 14  // RX del SDS011
+#define DHTPIN 4
 #define DHTTYPE DHT21
 #define LED_PIN 2
 
 // Si a los 5 s de despertarlo el SDS011 no entrego ninguna lectura, se le
 // reenvia la orden una vez: a veces la primera se pierde.
 const uint32_t REINTENTO_DESPERTAR_MS = 5000;
-const uint32_t INTERVALO_DHT_MS = 2500;      // el DHT21 pide 2 s entre lecturas
+const uint32_t INTERVALO_DHT_MS = 2500;          // el DHT21 pide 2 s entre lecturas
 const uint32_t INTERVALO_CONSULTA_PM_MS = 1000;  // una medicion del SDS011 por segundo
-const uint32_t PERIODO_INICIAL_S = 300;      // hasta escuchar la primera orden
+const uint32_t PERIODO_INICIAL_S = 300;          // hasta escuchar la primera orden
 
 // Auto-recuperacion
 const uint32_t WATCHDOG_S = 60;
-const uint8_t  PERIODOS_SIN_GATEWAY = 3;     // sin escuchar nada -> reinicio del E220
-const uint8_t  REINICIOS_RADIO_ANTES_DE_REINICIAR = 4;
+const uint8_t PERIODOS_SIN_GATEWAY = 3;  // sin escuchar nada -> reinicio del E220
+const uint8_t REINICIOS_RADIO_ANTES_DE_REINICIAR = 4;
 
 // Wi-Fi propio. Al minimo util (2 dBm) para bajar el consumo y el pico de
 // corriente: alcanza para la notebook al pie de la columna. Si no se ve la
@@ -132,50 +132,53 @@ Registro Log;
 
 struct OrdenMedir {
   uint16_t ronda;
-  uint8_t  estabilizacion_s;
+  uint8_t estabilizacion_s;
 };
 
-QueueHandle_t buzonOrden;   // core 1 -> core 0, de un solo lugar
+QueueHandle_t buzonOrden;  // core 1 -> core 0, de un solo lugar
 portMUX_TYPE muxResultado = portMUX_INITIALIZER_UNLOCKED;
-ResultadoMedicion resultado = {RONDA_NINGUNA, 0, 0, 0, 0, 0, 0};
+ResultadoMedicion resultado = { RONDA_NINGUNA, 0, 0, 0, 0, 0, 0 };
 
-volatile bool     midiendo    = false;
-volatile bool     errorSDS    = false;
-volatile bool     errorDHT    = false;
-volatile bool     huboMedicion = false;
-volatile uint32_t ultimaOrden = 0;     // ultimo MEDIR escuchado
-volatile uint32_t periodoMs   = PERIODO_INICIAL_S * 1000UL;
-volatile uint32_t pruebaHastaMs = 0;   // 0 = sin prueba de carga
-volatile bool     pruebaActiva = false;
+volatile bool midiendo = false;
+volatile bool errorSDS = false;
+volatile bool errorDHT = false;
+volatile bool huboMedicion = false;
+volatile uint32_t ultimaOrden = 0;  // ultimo MEDIR escuchado
+volatile uint32_t periodoMs = PERIODO_INICIAL_S * 1000UL;
+volatile uint32_t pruebaHastaMs = 0;  // 0 = sin prueba de carga
+volatile bool pruebaActiva = false;
 
 // Estado del SDS011 segun su ultima confirmacion (lo escribe core 0)
-enum EstadoSDS : uint8_t { SDS_SIN_DATO, SDS_DURMIENDO, SDS_TRABAJANDO, SDS_NO_CONFIRMA };
+enum EstadoSDS : uint8_t { SDS_SIN_DATO,
+                           SDS_DURMIENDO,
+                           SDS_TRABAJANDO,
+                           SDS_NO_CONFIRMA };
 volatile uint8_t estadoSDS = SDS_SIN_DATO;
-volatile bool    sdsEnConsulta = false;
+volatile bool sdsEnConsulta = false;
 
 // Prueba de sensores (la arranca la pagina web, la termina TareaSensores)
 struct LecturaEnVivo {
-  float    pm25, pm10, temperatura, humedad;   // ultima lectura (NAN = sin dato)
-  uint32_t msPM, msTH;                         // millis() de cada lectura
+  float pm25, pm10, temperatura, humedad;  // ultima lectura (NAN = sin dato)
+  uint32_t msPM, msTH;                     // millis() de cada lectura
   uint16_t lecturasPM, lecturasTH, fallasTH;
 };
-LecturaEnVivo enVivo = {NAN, NAN, NAN, NAN, 0, 0, 0, 0, 0};
-portMUX_TYPE  muxEnVivo = portMUX_INITIALIZER_UNLOCKED;
+LecturaEnVivo enVivo = { NAN, NAN, NAN, NAN, 0, 0, 0, 0, 0 };
+portMUX_TYPE muxEnVivo = portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t sensoresHastaMs = 0;
-volatile bool     pruebaSensores = false;
+volatile bool pruebaSensores = false;
 
 // ---- Radio (core 1) ----
 Receptor receptor;
-bool     rssiActivo = false;           // el E220 agrega el byte RSSI
-uint32_t ultimoContacto = 0;           // ultima trama valida del gateway
+bool rssiActivo = false;      // el E220 agrega el byte RSSI
+uint32_t ultimoContacto = 0;  // ultima trama valida del gateway
 uint16_t ultimaRondaMedir = RONDA_NINGUNA;
-int8_t   rssiBajada = 0;               // dBm de la ultima trama del gateway
-int8_t   rssiUltimoPedido = 0;
+int8_t rssiBajada = 0;  // dBm de la ultima trama del gateway
+int8_t rssiUltimoPedido = 0;
 uint32_t ultimoMedirMs = 0;
-bool     ackPendiente = false;
+bool ackPendiente = false;
 uint32_t tAck = 0;
 AckMedir ack;
-uint8_t  reiniciosRadioSeguidos = 0;
+uint8_t reiniciosRadioSeguidos = 0;
 uint32_t tUltimoReinicioRadio = 0;
 
 // Contadores (desde el arranque)
@@ -183,14 +186,14 @@ uint32_t cMedir = 0, cAcks = 0, cPedidos = 0, cRespuestas = 0, cOtras = 0, cIleg
 uint16_t radioReinicios = 0;
 
 // ---- E220 ----
-ConfigE220    estadoE220 = E220_SIN_LEER;
+ConfigE220 estadoE220 = E220_SIN_LEER;
 RegistrosE220 regsAntes = {}, regsAhora = {};
-bool          regsLeidos = false;
+bool regsLeidos = false;
 
 // ---- Arranque ----
-uint8_t  motivoReinicio = 0;
+uint8_t motivoReinicio = 0;
 uint16_t arranques = 0;
-char     nombreRed[16];
+char nombreRed[16];
 
 // ========================= SENSORES (core 0) ==========================
 void despertarSDS() {
@@ -227,8 +230,7 @@ void TareaSensores(void*) {
     uint32_t ahora = millis();
 
     OrdenMedir orden;
-    if (xQueueReceive(buzonOrden, &orden, 0) == pdPASS &&
-        ventana.iniciar(orden.ronda, orden.estabilizacion_s, ahora)) {
+    if (xQueueReceive(buzonOrden, &orden, 0) == pdPASS && ventana.iniciar(orden.ronda, orden.estabilizacion_s, ahora)) {
       despertarSDS();
       midiendo = true;
       hubLecturaSDS = false;
@@ -255,7 +257,7 @@ void TareaSensores(void*) {
       sdsPorSensores = true;
       reintentoSensores = false;
       inicioSensores = ahora;
-      ultimoDHT = ahora - INTERVALO_DHT_MS;   // primera T/HR enseguida
+      ultimoDHT = ahora - INTERVALO_DHT_MS;  // primera T/HR enseguida
       if (!ventana.activa()) {
         despertarSDS();
       }
@@ -280,8 +282,7 @@ void TareaSensores(void*) {
       enVivo.msPM = ahora;
       enVivo.lecturasPM++;
       portEXIT_CRITICAL(&muxEnVivo);
-    } else if (pruebaSensores && !ventana.activa() && enVivo.lecturasPM == 0 &&
-               !reintentoSensores && ahora - inicioSensores > REINTENTO_DESPERTAR_MS) {
+    } else if (pruebaSensores && !ventana.activa() && enVivo.lecturasPM == 0 && !reintentoSensores && ahora - inicioSensores > REINTENTO_DESPERTAR_MS) {
       despertarSDS();
       reintentoSensores = true;
       Log.println("[SENSORES] El SDS011 no responde, reintento");
@@ -310,8 +311,7 @@ void TareaSensores(void*) {
       if (leyoPM) {
         hubLecturaSDS = true;
         ventana.agregarPM(p25, p10, ahora);
-      } else if (!hubLecturaSDS && !reintentado &&
-                 ventana.transcurrido(ahora) > REINTENTO_DESPERTAR_MS) {
+      } else if (!hubLecturaSDS && !reintentado && ventana.transcurrido(ahora) > REINTENTO_DESPERTAR_MS) {
         despertarSDS();
         reintentado = true;
         Log.println("[SDS011] No responde, reintento");
@@ -361,10 +361,10 @@ bool transaccionE220(const uint8_t* cmd, size_t n, uint8_t* r, size_t largo) {
 }
 
 bool leerE220(RegistrosE220& regs) {
-  const uint8_t cmd[] = {0xC1, 0x00, 0x06};
+  const uint8_t cmd[] = { 0xC1, 0x00, 0x06 };
   uint8_t r[9];
   if (!transaccionE220(cmd, sizeof(cmd), r, sizeof(r)) || r[1] != 0x00 || r[2] != 0x06) return false;
-  regs = {r[3], r[4], r[5], r[6], r[7], r[8]};
+  regs = { r[3], r[4], r[5], r[6], r[7], r[8] };
   return true;
 }
 
@@ -389,7 +389,7 @@ void revisarE220() {
     Log.println("[E220] NO responde en modo configuración (¿alimentación? ¿M0/M1?)");
     return;
   }
-  if (!regsLeidos) regsAntes = r;   // como estaba al arrancar
+  if (!regsLeidos) regsAntes = r;  // como estaba al arrancar
   regsLeidos = true;
   const RegistrosE220 d = registrosDeseados(r);
   if (registrosIguales(r, d)) {
@@ -398,7 +398,7 @@ void revisarE220() {
   } else {
     Log.printf("[E220] Corrijo: REG0 %02X->%02X REG1 %02X->%02X REG3 %02X->%02X\n", r.reg0,
                d.reg0, r.reg1, d.reg1, r.reg3, d.reg3);
-    const uint8_t cmd[] = {0xC0, 0x02, 0x04, d.reg0, d.reg1, d.reg2, d.reg3};
+    const uint8_t cmd[] = { 0xC0, 0x02, 0x04, d.reg0, d.reg1, d.reg2, d.reg3 };
     uint8_t eco[7];
     transaccionE220(cmd, sizeof(cmd), eco, sizeof(eco));
     delay(100);
@@ -438,25 +438,25 @@ void responder() {
   portEXIT_CRITICAL(&muxResultado);
 
   RespuestaV3 resp;
-  resp.base.magia       = MAGIA_NODO;
-  resp.base.id_nodo     = ID_NODO;
-  resp.base.ronda       = r.ronda;
-  resp.base.estado      = r.estado;
+  resp.base.magia = MAGIA_NODO;
+  resp.base.id_nodo = ID_NODO;
+  resp.base.ronda = r.ronda;
+  resp.base.estado = r.estado;
   resp.base.muestras_pm = r.muestras_pm;
-  resp.base.pm25        = r.pm25;
-  resp.base.pm10        = r.pm10;
+  resp.base.pm25 = r.pm25;
+  resp.base.pm10 = r.pm10;
   resp.base.temperatura = r.temperatura;
-  resp.base.humedad     = r.humedad;
-  resp.ext.version         = VERSION_PROTOCOLO;
-  resp.ext.firmware        = FIRMWARE_CODIGO;
-  resp.ext.rssi_bajada     = rssiUltimoPedido;
-  resp.ext.ultima_medir    = ultimaRondaMedir;
+  resp.base.humedad = r.humedad;
+  resp.ext.version = VERSION_PROTOCOLO;
+  resp.ext.firmware = FIRMWARE_CODIGO;
+  resp.ext.rssi_bajada = rssiUltimoPedido;
+  resp.ext.ultima_medir = ultimaRondaMedir;
   resp.ext.motivo_reinicio = motivoReinicio;
-  resp.ext.arranques       = arranques;
+  resp.ext.arranques = arranques;
   resp.ext.radio_reinicios = radioReinicios;
-  resp.ext.config_e220     = estadoE220;
+  resp.ext.config_e220 = estadoE220;
   const uint32_t min = millis() / 60000UL;
-  resp.ext.encendido_min   = min > 65535 ? 65535 : (uint16_t)min;
+  resp.ext.encendido_min = min > 65535 ? 65535 : (uint16_t)min;
   transmitir(&resp, sizeof(resp));
   cRespuestas++;
   Log.printf("[LoRa TX] Datos de la ronda %u enviados al gateway\n", (unsigned)r.ronda);
@@ -474,7 +474,7 @@ void atenderComando(const Trama& t) {
     ultimoMedirMs = millis();
     if (c.periodo_s > 0) periodoMs = (uint32_t)c.periodo_s * 1000UL;
     const bool repetida = c.ronda == ultimaRondaMedir;
-    OrdenMedir orden = {c.ronda, c.estabilizacion_s};
+    OrdenMedir orden = { c.ronda, c.estabilizacion_s };
     xQueueOverwrite(buzonOrden, &orden);
     if (!repetida) {
       ultimaRondaMedir = c.ronda;
@@ -488,7 +488,10 @@ void atenderComando(const Trama& t) {
     // siguiente de la orden. Si la lista no me nombra, ya me lo recibio.
     uint8_t turno = 0;
     for (uint8_t i = 0; i < t.n_lista; i++)
-      if (t.lista[i] == ID_NODO) { turno = (uint8_t)(i + 1); break; }
+      if (t.lista[i] == ID_NODO) {
+        turno = (uint8_t)(i + 1);
+        break;
+      }
     if (turno == 0) return;
     ack.magia = MAGIA_ACK;
     ack.id_nodo = ID_NODO;
@@ -499,12 +502,15 @@ void atenderComando(const Trama& t) {
     tAck = millis() + (uint32_t)turno * SLOT_ACK_MS;
     ackPendiente = true;
   } else if (c.tipo == CMD_ENVIAR) {
-    if (c.destino != ID_NODO) { cOtras++; return; }
+    if (c.destino != ID_NODO) {
+      cOtras++;
+      return;
+    }
     cPedidos++;
     rssiUltimoPedido = t.rssi_dbm ? rssiCorto(t.rssi_dbm) : 0;
     if (t.rssi_dbm) Log.printf("[LoRa RX] Pedido de datos (RSSI %d dBm)\n", t.rssi_dbm);
     else Log.println("[LoRa RX] Pedido de datos");
-    ackPendiente = false;   // no deberia haber uno, pero el pedido manda
+    ackPendiente = false;  // no deberia haber uno, pero el pedido manda
     responder();
   }
 }
@@ -514,11 +520,11 @@ void atenderRadio() {
   uint8_t rafaga[Receptor::TAM];
   const unsigned n = receptor.listo(millis(), rafaga);
   if (n > 0) {
-    static const uint8_t MARCAS[] = {MAGIA_GATEWAY};
+    static const uint8_t MARCAS[] = { MAGIA_GATEWAY };
     Trama t;
     if (interpretarRafaga(rafaga, n, rssiActivo ? 1 : 0, MARCAS, 1, t)) atenderComando(t);
     else if (rafaga[0] != MAGIA_NODO && rafaga[0] != MAGIA_ACK && rafaga[0] != MAGIA_PRUEBA)
-      cIlegibles++;   // lo de otros nodos no cuenta como ilegible
+      cIlegibles++;  // lo de otros nodos no cuenta como ilegible
     else cOtras++;
   }
 
@@ -568,7 +574,7 @@ void tickPrueba() {
   }
   if (ahora - ultimaTx < 1000) return;
   ultimaTx = ahora;
-  uint8_t trama[30] = {MAGIA_PRUEBA, ID_NODO};
+  uint8_t trama[30] = { MAGIA_PRUEBA, ID_NODO };
   numero++;
   transmitir(trama, sizeof(trama));
 }
@@ -576,13 +582,17 @@ void tickPrueba() {
 // ============================ LED (core 1) ============================
 void parpadear(uint8_t veces, uint16_t encendido_ms, uint16_t pausa_final_ms) {
   for (uint8_t i = 0; i < veces; i++) {
-    digitalWrite(LED_PIN, HIGH); vTaskDelay(encendido_ms / portTICK_PERIOD_MS);
-    digitalWrite(LED_PIN, LOW);  vTaskDelay(encendido_ms / portTICK_PERIOD_MS);
+    digitalWrite(LED_PIN, HIGH);
+    vTaskDelay(encendido_ms / portTICK_PERIOD_MS);
+    digitalWrite(LED_PIN, LOW);
+    vTaskDelay(encendido_ms / portTICK_PERIOD_MS);
   }
   vTaskDelay(pausa_final_ms / portTICK_PERIOD_MS);
 }
 
-bool sinOrdenes() { return millis() - ultimaOrden > 2 * periodoMs + 30000UL; }
+bool sinOrdenes() {
+  return millis() - ultimaOrden > 2 * periodoMs + 30000UL;
+}
 
 void TareaLED(void*) {
   pinMode(LED_PIN, OUTPUT);
@@ -610,11 +620,11 @@ void TareaLED(void*) {
 
 // ========================== PAGINA WEB (core 1) =======================
 const char* ESTILO =
-    "<meta name=viewport content='width=device-width,initial-scale=1'>"
-    "<style>body{font-family:sans-serif;margin:12px;max-width:720px}"
-    "table{border-collapse:collapse;width:100%}td{border-bottom:1px solid #ddd;padding:4px}"
-    "td:first-child{color:#555;width:45%}h2{margin-top:20px}a{margin-right:12px}"
-    ".mal{color:#b00;font-weight:bold}.bien{color:#070}</style>";
+  "<meta name=viewport content='width=device-width,initial-scale=1'>"
+  "<style>body{font-family:sans-serif;margin:12px;max-width:720px}"
+  "table{border-collapse:collapse;width:100%}td{border-bottom:1px solid #ddd;padding:4px}"
+  "td:first-child{color:#555;width:45%}h2{margin-top:20px}a{margin-right:12px}"
+  ".mal{color:#b00;font-weight:bold}.bien{color:#070}</style>";
 
 String fila(const char* nombre, const String& valor) {
   return String("<tr><td>") + nombre + "</td><td>" + valor + "</td></tr>";
@@ -635,25 +645,25 @@ String textoRegs(const RegistrosE220& r) {
 
 String textoReinicioLargo(uint8_t r) {
   switch (r) {
-    case ESP_RST_POWERON:  return "encendido (se cortó y volvió la alimentación)";
+    case ESP_RST_POWERON: return "encendido (se cortó y volvió la alimentación)";
     case ESP_RST_BROWNOUT: return "<span class=mal>brownout (la tensión cayó)</span>";
-    case ESP_RST_SW:       return "por software (OTA o auto-recuperación)";
-    case ESP_RST_PANIC:    return "<span class=mal>panic (excepción del firmware)</span>";
+    case ESP_RST_SW: return "por software (OTA o auto-recuperación)";
+    case ESP_RST_PANIC: return "<span class=mal>panic (excepción del firmware)</span>";
     case ESP_RST_TASK_WDT:
     case ESP_RST_INT_WDT:
-    case ESP_RST_WDT:      return "<span class=mal>watchdog (algo se colgó)</span>";
-    case ESP_RST_EXT:      return "botón de reset";
-    default:               return textoReinicioCodigo(r);
+    case ESP_RST_WDT: return "<span class=mal>watchdog (algo se colgó)</span>";
+    case ESP_RST_EXT: return "botón de reset";
+    default: return textoReinicioCodigo(r);
   }
 }
 
 String textoEstadoSDS() {
   String t;
   switch (estadoSDS) {
-    case SDS_DURMIENDO:   t = "<span class=bien>durmiendo (ventilador apagado)</span>"; break;
-    case SDS_TRABAJANDO:  t = "trabajando"; break;
+    case SDS_DURMIENDO: t = "<span class=bien>durmiendo (ventilador apagado)</span>"; break;
+    case SDS_TRABAJANDO: t = "trabajando"; break;
     case SDS_NO_CONFIRMA: t = "<span class=mal>no confirma las órdenes</span>"; break;
-    default:              t = "sin dato"; break;
+    default: t = "sin dato"; break;
   }
   t += sdsEnConsulta ? " · modo consulta" : " · <span class=mal>modo consulta sin confirmar</span>";
   return t;
@@ -669,8 +679,14 @@ void paginaEstado() {
   String h;
   h.reserve(4096);
   h += "<!doctype html><html><head><meta charset=utf-8><meta http-equiv=refresh content=5>";
-  h += "<title>"; h += nombreRed; h += "</title>"; h += ESTILO; h += "</head><body>";
-  h += "<h1>"; h += nombreRed; h += "</h1>";
+  h += "<title>";
+  h += nombreRed;
+  h += "</title>";
+  h += ESTILO;
+  h += "</head><body>";
+  h += "<h1>";
+  h += nombreRed;
+  h += "</h1>";
   h += "<a href=/log>Monitor serie</a><a href=/sensores>Prueba de sensores</a>"
        "<a href=/prueba>Prueba de carga</a><a href=/actualizar>Actualizar firmware</a>";
 
@@ -699,8 +715,8 @@ void paginaEstado() {
 
   h += "<h2>Módulo E220</h2><table>";
   h += fila("Configuración", estadoE220 == E220_OK || estadoE220 == E220_CORREGIDA
-                                 ? String("<span class=bien>") + textoConfigE220(estadoE220) + "</span>"
-                                 : String("<span class=mal>") + textoConfigE220(estadoE220) + "</span>");
+                               ? String("<span class=bien>") + textoConfigE220(estadoE220) + "</span>"
+                               : String("<span class=mal>") + textoConfigE220(estadoE220) + "</span>");
   if (regsLeidos) {
     h += fila("Canal", String(regsAhora.reg2) + " (" + String(410.125 + regsAhora.reg2, 3) + " MHz)");
     h += fila("Velocidad en el aire", textoAire(regsAhora.reg0));
@@ -740,7 +756,7 @@ void paginaPrueba() {
       pruebaActiva = true;
       Log.printf("[PRUEBA] Prueba de carga por %ld s: SDS011 encendido + 1 TX LoRa por segundo\n", s);
     } else {
-      pruebaHastaMs = millis();   // la corta tickPrueba
+      pruebaHastaMs = millis();  // la corta tickPrueba
     }
     web.sendHeader("Location", "/prueba");
     web.send(303);
@@ -771,13 +787,13 @@ void paginaSensores() {
     if (s > 0) {
       if (s > SENSORES_MAX_S) s = SENSORES_MAX_S;
       portENTER_CRITICAL(&muxEnVivo);
-      enVivo = {NAN, NAN, NAN, NAN, 0, 0, 0, 0, 0};
+      enVivo = { NAN, NAN, NAN, NAN, 0, 0, 0, 0, 0 };
       portEXIT_CRITICAL(&muxEnVivo);
       sensoresHastaMs = millis() + (uint32_t)s * 1000UL;
       pruebaSensores = true;
       Log.printf("[SENSORES] Prueba de sensores por %ld s\n", s);
     } else {
-      sensoresHastaMs = millis();   // la corta TareaSensores
+      sensoresHastaMs = millis();  // la corta TareaSensores
     }
     web.sendHeader("Location", "/sensores");
     web.send(303);
@@ -910,16 +926,24 @@ void iniciarWiFi() {
   web.on("/sensores.json", datosSensores);
   web.on("/actualizar", HTTP_GET, paginaActualizar);
   web.on("/actualizar", HTTP_POST, finActualizar, subiendoActualizacion);
-  web.onNotFound([]() { web.send(404, "text/plain", "No existe"); });
+  web.onNotFound([]() {
+    web.send(404, "text/plain", "No existe");
+  });
   web.begin();
 
   char host[16];
   snprintf(host, sizeof(host), "estacion-%02u", (unsigned)ID_NODO);
   ArduinoOTA.setHostname(host);
   ArduinoOTA.setPassword(OTA_CLAVE);
-  ArduinoOTA.onStart([]() { Log.println("[OTA] Inicio (IDE)"); });
-  ArduinoOTA.onProgress([](unsigned int, unsigned int) { esp_task_wdt_reset(); });
-  ArduinoOTA.onError([](ota_error_t e) { Log.printf("[OTA] Error %u\n", (unsigned)e); });
+  ArduinoOTA.onStart([]() {
+    Log.println("[OTA] Inicio (IDE)");
+  });
+  ArduinoOTA.onProgress([](unsigned int, unsigned int) {
+    esp_task_wdt_reset();
+  });
+  ArduinoOTA.onError([](ota_error_t e) {
+    Log.printf("[OTA] Error %u\n", (unsigned)e);
+  });
   ArduinoOTA.begin();
 
   Log.printf("[WiFi] Red \"%s\" en http://%s\n", nombreRed, WiFi.softAPIP().toString().c_str());
@@ -940,10 +964,10 @@ void loop() {
 void iniciarWatchdog() {
   esp_task_wdt_config_t cfg = {};
   cfg.timeout_ms = WATCHDOG_S * 1000;
-  cfg.idle_core_mask = 0;     // solo las tareas que se anotan
-  cfg.trigger_panic = true;   // reinicia el ESP32
+  cfg.idle_core_mask = 0;    // solo las tareas que se anotan
+  cfg.trigger_panic = true;  // reinicia el ESP32
   if (esp_task_wdt_reconfigure(&cfg) != ESP_OK) esp_task_wdt_init(&cfg);
-  esp_task_wdt_add(NULL);     // la tarea del loop (radio y web)
+  esp_task_wdt_add(NULL);  // la tarea del loop (radio y web)
 }
 
 void contarArranque() {
@@ -969,12 +993,12 @@ void setup() {
   Log.printf("\n[NODO] %s | firmware " FIRMWARE_VERSION " | protocolo v3 | arranque #%u (%s)\n",
              nombre, (unsigned)arranques, textoReinicioCodigo(motivoReinicio));
 
-  revisarE220();   // deja el modulo en modo transparente
+  revisarE220();  // deja el modulo en modo transparente
 
   // Con los pines explicitos: la variante de un solo argumento reinicia el
   // puerto sin pines y, segun la version del core, puede ir a los de fabrica.
   pm.begin(&Serial1, RX_SDS, TX_SDS);
-  delay(1000);   // el SDS011 recien encendido no atiende comandos de inmediato
+  delay(1000);  // el SDS011 recien encendido no atiende comandos de inmediato
   // Despierto para que acepte el cambio de modo; despues a dormir hasta la orden.
   despertarSDS();
   sdsEnConsulta = pm.modoConsulta();
